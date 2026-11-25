@@ -23,6 +23,31 @@
 | 精度 / 线程 | float32 / 1                                                                             | float32 / 4                                             |
 | 数据与初值   | `expression.npz`：`a84cc2c7…`；`gradient.npz`：`b3b3d273…`；`initial_states.pt`：`00eb331e…` | `features.npz`，56000 行 512 维，SHA-256 `a07578f6…`        |
 | 正式输出    | `outputs_T0006_20261119_01/`                                                            | `outputs_eval_T0008_20261119_223025_177703/`            |
+
+第一题在 `code/q1_neural_network/` 下执行：
+
+```bash
+python -m pytest -q
+python main.py --task expression --device cpu \
+  --output outputs_T0006_20261119_01/expression
+python main.py --task gradient --device cpu \
+  --output outputs_T0006_20261119_01/gradient
+```
+
+第二题在 `code/q2_clustering/` 下由 Slurm 作业 177703 执行：
+
+```bash
+python extras.py self-check --device cuda
+python extras.py self-check --device cuda --dtype float64
+python extras.py run --stage fit --device cuda \
+  --config config.json --output outputs_fit_T0008_20261119_223025_177703
+python extras.py evaluate --device cuda \
+  --experiment outputs_fit_T0008_20261119_223025_177703 \
+  --output outputs_eval_T0008_20261119_223025_177703
+python extras.py check-output \
+  --output outputs_eval_T0008_20261119_223025_177703
+```
+
 ## 1 第一题：神经网络的拟合与梯度传播
 
 ### 1.1 实验 A：双峰函数拟合的结果
@@ -226,6 +251,8 @@ Sigmoid 的导数最大为 0.25，多个局部导数与权重矩阵连乘可能�
 2. **簇结构。** K=10 的 10 个簇大小在 5,049–6,308 之间，没有极小簇；K=12 起出现 26、9、1 等极小簇，说明多出的中心主要是在拆分已有簇。这说明数据按 K = 10 划分最合理。
 3. **稳定性。** 由 **2.3** 可知，KMeans的十个分区仍完全一致，而GMM有一个种子得到不同分区。这可以说明KMeans，K = 10 在当前预算下的初始化稳定性更有优势；据此选择 KMeans 而不是 GMM。
 4. **其他指标：** CH 和 DB 也在 K=10 达到最优。
+
+最终输出位于 `code/q2_clustering/outputs_eval_T0008_20261119_223025_177703/`：`clusters.npy` 形状为 (56000,)，dtype 为 int32，包含 10 个非空簇，簇大小为 5,049–6,308；文件 SHA-256 为 `31ada197…c5b1921b`（完整值见 `export_manifest.json`），与 `export_manifest.json` 及选中候选的标签一致。`manifest.json` 为 `completed`（32/32 候选成功，16 组 eligible），`python extras.py check-output --output ...` 返回 `passed: true`。
 
 ### 2.5 T2：为什么会出现这个实验现象？
 
