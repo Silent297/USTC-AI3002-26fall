@@ -3,6 +3,7 @@
 > 核查对象：`docs/reports/report.md`（SHA-256 `effe8992cf65159a56715421f709420a3c3246024a7721520fecd9dc166db6d6`）、`docs/reports/report.pdf`（14 页，SHA-256 `fee6d52b516181998e337078e3b1b25da8c4c0bbd4226a450ca3395782a0d147`）。
 > 对照：`lab2.pdf` 第 1–11 页。
 > 任务：TD012。只读核查，未修改报告。
+> 更新（2026-11-25，TD016）：`report.md` 已同步最新 revised（含指标段、清除草稿标记、表 8 编号、两处分页），并重建 14 页 PDF；报告内问题已清，当前只剩 `submit/` 打包。
 
 ## 1. 结论
 
