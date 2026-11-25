@@ -120,6 +120,49 @@ class FrozenDiagnosticsTests(unittest.TestCase):
         self.assertEqual(summary['interventions']['original']['changed_vs_original_direct64_raw_ids'], 0)
         self.assertTrue((output / 'artifact_hashes.json').is_file())
 
+    def test_CPU_supplement_without_CUDA_or_Slurm(self):
+        import json
+        import uuid
+        import torch
+        from utils import runtime
+        from evaluate import evaluate_partition
+        from sklearn import metrics
+        root = Path(__file__).resolve().parents[3] / '_tmp/T0024'
+        output = root / ('toy_cpu_' + uuid.uuid4().hex)
+        X = np.array([[-3., 0.], [-2.9, .1], [-3.1, -.1], [3., 0.], [2.9, .1], [3.1, -.1]], np.float32)
+        model = dict(weights=np.array([.4, .6]), means=np.array([[-3., 0.], [3., 0.]]),
+                     variances=np.array([[.1, .2], [.2, .1]]))
+        labels = np.array([0, 0, 0, 1, 1, 1], np.int32)
+        sample = np.arange(6)
+        runtime.configure('cpu', 'float64', 1)
+        reference = evaluate_partition(X, labels, sample, diagnosis.load_implementation())
+        for name in ('silhouette', 'calinski_harabasz', 'davies_bouldin'):
+            expected = getattr(metrics, name + '_score')(X.astype(np.float64), labels)
+            self.assertAlmostEqual(reference[name], expected, places=7)
+        rows = [dict(key=k, objective=0., best_restart=0, converged=True,
+                     **{n: reference[n] for n in ('silhouette', 'calinski_harabasz', 'davies_bouldin')})
+                for k in diagnosis.KEYS]
+        args = SimpleNamespace(command='cpu', output=output, p2=Path('.'), pca=None)
+        # Every real score and metric runs on CPU; no device redirection/mocking.
+        with patch.object(diagnosis, 'load_inputs', return_value=(X, [model, model], [labels, labels],
+                                                                 rows, sample, None, [])), \
+                patch.object(torch.cuda, 'is_available', side_effect=AssertionError('CPU mode touched CUDA')), \
+                patch.object(torch.cuda, 'get_device_name', side_effect=AssertionError('CPU mode touched CUDA')):
+            diagnosis.execute(args)
+        summary = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
+        self.assertEqual(summary['task'], 'T0024')
+        self.assertEqual(summary['device'], 'cpu')
+        self.assertIsNone(summary['gpu'])
+        self.assertEqual(summary['metric_dtype'], 'float64')
+        self.assertTrue(summary['CPU_supplement_not_CUDA_replay'])
+        self.assertTrue(summary['full_interventions_executed'])
+        self.assertTrue(summary['all_metrics_ok'])
+        self.assertTrue(summary['nearest_frozen_mean_identity_verified'])
+        for result in summary['interventions'].values():
+            self.assertAlmostEqual(result['silhouette'], reference['silhouette'], places=12)
+        with self.assertRaises(ValueError):
+            diagnosis.execute(args)  # Existing output must not be overwritten.
+
 
 if __name__ == '__main__':
     unittest.main()

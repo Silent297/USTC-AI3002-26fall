@@ -2,7 +2,8 @@
 
 local: archived labels/parameters/PCA + fixed 3000-row CPU density diagnosis.
 run: Slurm CUDA full-row density diagnosis and frozen 2x2 interventions.
-Both modes use direct (x-mu)^2 float64 scores; metrics in run use original
+cpu: explicitly authorized full-row CPU supplement, float64 geometry metrics.
+All modes use direct (x-mu)^2 float64 scores; metrics in run use original
 float32 CUDA evaluation kernels and original common silhouette subset.
 """
 import argparse
@@ -15,6 +16,7 @@ import platform
 import shutil
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 import matplotlib
@@ -309,12 +311,16 @@ def seal(output, paths, before, summary):
 def execute(args):
     start = time.perf_counter()
     require(not args.output.exists(), "choose a new output directory")
-    full = args.command == "run"
-    if full:
+    cpu_full = args.command == "cpu"
+    full = args.command in ("run", "cpu")
+    task = "T0024" if cpu_full else "T0023"
+    if args.command == "run":
         require(bool(os.environ.get("SLURM_JOB_ID")), "run must execute inside a Slurm allocation")
         require(torch.cuda.is_available() and "A100" in torch.cuda.get_device_name(0), "run requires Slurm A100")
     torch.set_num_threads(4)
-    device = "cuda" if full else "cpu"
+    device = "cuda" if args.command == "run" else "cpu"
+    metric_dtype = "float64" if cpu_full else "float32"
+    print(f"{task}: {args.command}, device={device}, metric dtype={metric_dtype}; verifying inputs", flush=True)
     X, models, labels, rows, indices, scores, paths = load_inputs(args.p2, None if full else args.pca)
     paths.extend([Path(__file__), PACKAGE / "run_gmm_anomaly_T0023.sbatch"])
     before = {str(p): digest(p) for p in paths}
@@ -328,16 +334,21 @@ def execute(args):
     changed = aligned != labels[0]
     params, sphere = variants(models[1])
     # Persist the complete intervention definition before computing effects.
-    protocol = dict(task="T0023", refit=False, means_fixed=True, shared_spherical_variance=sphere,
+    protocol = dict(task=task, refit=False, means_fixed=True, shared_spherical_variance=sphere,
                     sphere_definition="sum_k(pi_k * sum_d(v_kd)) / (sum_k(pi_k) * D), original parameters only",
                     interventions=list(VARIANTS), score_dtype="float64", score_formula="direct (x-mu)^2/v",
-                    evaluation_dtype="float32", silhouette_rows=3000, silhouette_seed=20261011,
+                    evaluation_device=device, evaluation_dtype=metric_dtype,
+                    CPU_supplement_not_CUDA_replay=cpu_full,
+                    silhouette_rows=3000, silhouette_seed=20261011,
                     subset_distance_scope="within subset", CH_DB_scope="full original 512-dimensional features",
                     input_sha256=before)
     save_json(args.output / "protocol.json", protocol)
-    summary = dict(task="T0023", mode=args.command, device=device, python=platform.python_version(),
+    summary = dict(task=task, mode=args.command, device=device, python=platform.python_version(),
+                   started_at=datetime.now().astimezone().isoformat(),
+                   pid=os.getpid(), cpu_logical_processors=os.cpu_count(), threads=4, score_batch_size=256,
+                   metric_dtype=metric_dtype, CPU_supplement_not_CUDA_replay=cpu_full,
                    torch=torch.__version__, numpy=np.__version__, cuda=torch.version.cuda,
-                   gpu=torch.cuda.get_device_name(0) if full else None,
+                   gpu=torch.cuda.get_device_name(0) if device == "cuda" else None,
                    slurm={k: os.environ.get(k) for k in ("SLURM_JOB_ID", "SLURM_JOB_NODELIST", "SLURM_JOB_NAME")},
                    mapping_special_to_normal=mapping.tolist(), changed_rows=int(changed.sum()),
                    archived_pair_ARI=float(adjusted_rand_score(*labels)),
@@ -351,6 +362,7 @@ def execute(args):
     use_indices = np.arange(len(X)) if full else indices
     data = X if full else X[indices]
     np.save(args.output / "density_indices.npy", use_indices)
+    print(f"Computing stable float64 densities on {len(data)} rows (two archived models)", flush=True)
     normal = score_points(data, tuple(models[0][n] for n in ("weights", "means", "variances")), device)
     special = score_points(data, params["original"], device)
     points = {"normal_" + k: v for k, v in normal.items()}
@@ -364,6 +376,7 @@ def execute(args):
         check = legacy_check(data, model, stable, implementation, device)
         check["direct64_disagreements_with_archive"] = int(np.count_nonzero(stable["labels"] != lab[use_indices]))
         summary["same_rows_numerical_check"][name] = check
+        print(f"Numerical check {name}: {json.dumps(check)}", flush=True)
     if not full:
         structure_plots(args.output, scores, labels, models)
         summary["parameters"] = [{"key": key, "min_variance": float(m["variances"].min()),
@@ -377,17 +390,19 @@ def execute(args):
     else:
         from utils import runtime
         from evaluate import evaluate_partition
-        runtime.configure("cuda", "float32", 4)
+        runtime.configure(device, metric_dtype, 4)
         implementation = load_implementation()  # refresh the module's device binding
         all_labels = dict(archived_normal=labels[0], archived_special=labels[1])
         density_means = {}
         for name in VARIANTS:
+            print(f"Frozen intervention assignment: {name}", flush=True)
             out = special if name == "original" else score_points(X, params[name], device)
             all_labels[name] = out["labels"].astype(np.int32)
             density_means[name] = float(out["ll"].mean())
         np.savez_compressed(args.output / "intervention_labels.npz", **all_labels)
         results = {}
         for name, lab in all_labels.items():
+            print(f"Geometry evaluation ({device} {metric_dtype}): {name}", flush=True)
             result = evaluate_partition(X, lab, indices, implementation)
             if name in density_means:
                 result["direct64_mean_log_density"] = density_means[name]
@@ -408,12 +423,15 @@ def execute(args):
             nearest.append((block[:, None] - mu).square().sum(2).argmin(1).cpu().numpy())
         np.testing.assert_array_equal(np.concatenate(nearest), all_labels["uniform_shared"])
         summary["interventions"] = results
-        summary["archived_metric_replay_differences"] = {
+        difference_key = ("differences_from_archived_CUDA_float32" if cpu_full
+                          else "archived_metric_replay_differences")
+        summary[difference_key] = {
             name: {metric: (results[name][metric] - row[metric]) if results[name][metric] is not None else None
                    for metric in ("silhouette", "calinski_harabasz", "davies_bouldin")}
             for name, row in zip(("archived_normal", "archived_special"), rows)}
         summary["all_metrics_ok"] = all(m["status"] == "ok" for r in results.values() for m in r["metrics"].values())
         summary["nearest_frozen_mean_identity_verified"] = True
+        summary["full_interventions_executed"] = True
         # Summary is sealed even when metrics failed: preserve evidence, return nonzero.
         fig, axes = plt.subplots(1, 3, figsize=(13, 4), constrained_layout=True)
         for ax, metric in zip(axes, ("silhouette", "calinski_harabasz", "davies_bouldin")):
@@ -421,9 +439,10 @@ def execute(args):
             ax.bar(range(4), [v if v is not None else np.nan for v in values])
             ax.set(xticks=range(4), xticklabels=VARIANTS, title=metric)
             ax.tick_params(axis="x", labelrotation=35)
-        fig.suptitle("Frozen anomalous means; direct64 assignment, original CUDA float32 metrics")
+        fig.suptitle(f"Frozen anomalous means; direct64 assignment, {device} {metric_dtype} metrics")
         fig.savefig(args.output / "gmm_anomaly_interventions.png", dpi=180); plt.close(fig)
     summary["elapsed_seconds"] = time.perf_counter() - start
+    summary["completed_at"] = datetime.now().astimezone().isoformat()
     seal(args.output, paths, before, summary)
     print(json.dumps({k: summary[k] for k in ("task", "mode", "changed_rows", "density_rows", "elapsed_seconds")}), flush=True)
     if full:
@@ -432,7 +451,7 @@ def execute(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("local", "run"))
+    parser.add_argument("command", choices=("local", "run", "cpu"))
     parser.add_argument("--p2", type=Path, default=P2)
     parser.add_argument("--pca", type=Path, default=PCA)
     parser.add_argument("--output", type=Path, required=True)
