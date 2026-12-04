@@ -34,7 +34,7 @@
 | 表 2 实验 B 四组参数 | 同文件 `PLANS["gradient"]` | `outputs_T0006_20261119_01/gradient/results.json` |
 | 图 1 训练 MSE 曲线 | `utils/plot.py::plot_results` | `.../expression/training.png` |
 | 图 2 `x2=0` 截面 | 同上（`predictions.npz` 的 `grid/reference`） | `.../expression/fitting.png` |
-| 图 3 B 组训练曲线 | 同上 | `.../gradient/training.png` |
+| 图 3 实验 B 四组训练曲线 | 同上 | `.../gradient/training.png` |
 | 图 4 逐层相对梯度 ρℓ | `train.py` 调 `utils/diagnostics.py::gradient_profile`，`plot_results` 画 | `.../gradient/gradients.png` |
 | 表 3 Q2 全部设置 | `code/q2_clustering/config.json` | 同目录 `config.json`（被复制进输出目录） |
 | 表 4/表 5 候选结果 | `submission.py` 八函数 + 框架 `train.py`/`evaluate.py` | `outputs_eval_T0008_20261119_223025_177703/` |
@@ -71,7 +71,7 @@ PLANS = {
 
 运行用 `optimizer = "adam" if task == "expression" else "sgd"`（`main.py:52`）：实验 A 用 Adam，实验 B 用 SGD，与报告表头一致。
 
-**批量说明（易被问）**：报告写 "batch 1024"，代码里没有 `DataLoader`，而是**全量 1024 行一次前向**——"batch 1024"即整批，因为题目给定 `train_size = 1024`，全批训练与随机梯度下降的区别只在 `steps` 计数上。答辩口径：*每步用全部 1024 个训练样本算一次 MSE 并更新一次参数*。
+**批量说明（易被问）**：报告表 1 写 "batch 1024"，代码里没有 `DataLoader`、也没有 mini-batch 采样，而是**每步一次全批前向**：用全部 1024 个训练样本算一次 MSE、反传一次、更新一次参数。因此这里的"batch"就是整批，`steps` 是参数更新次数而不是 epoch 数。答辩口径：*这是全批（full-batch）梯度下降，每步用 `train_x` 的全部 1024 行*。
 
 ## 1.2 训练流程（谁在调 `train`）
 
