@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import matplotlib
-matplotlib.use("Agg")
+matplotlib.use("Agg")   # 无显示环境（Slurm 计算节点 / 本地后台）也能出图：只写文件、不弹窗
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -142,6 +142,15 @@ def run(source, output):
         restart_stop_reasons={method: {str(k): {reason: sum(r["method"] == method and r["k"] == k
             and r["stop_reason"] == reason for r in restarts) for reason in sorted({r["stop_reason"] for r in restarts})}
             for k in cfg["candidate_k"]} for method in p2.METHODS})
+    # ── 图 1：p2_metrics.png —— 三个质量指标随 K 的变化 ──────────────────────
+    # 数据：identities[(method, k, seed)] 是本文件重建的候选表，指标值取自存档 results；
+    #       画面共 2 方法 × 3 个 K × 10 个 seed = 60 个点。
+    # 取舍：所有种子都画出来（不剔除异常种子），避免"只报均值"掩盖 seed20261123
+    #       这类与其他 9 个种子分区不同的离群结果。
+    # 编码：横轴 K；kmeans/GMM 横向错开 ±0.16 防止重叠；小圆点 = 单个 seed；
+    #       菱形 + 折线 = 该 (方法,K) 组 10 个 seed 的均值。
+    # 读法：Silhouette 越大越好且在 K=10 有唯一高峰；CH 用对数轴（跨 1e4~2e6），
+    #       其 GMM 曲线非单调（K=12 塌到 2e5、K=30 又回到 3.6e5）；DB 越小越好。
     # Show every seed; no seed is dropped from the plotted quality distribution.
     colors = dict(kmeans="#1766a3", gmm="#cf6817")
     fig, axes = plt.subplots(1, 3, figsize=(13, 4.1))
@@ -149,20 +158,28 @@ def run(source, output):
         for method, offset in (("kmeans", -.16), ("gmm", .16)):
             means = []
             for index, k in enumerate(cfg["candidate_k"]):
-                values = [identities[method, k, s][metric] for s in cfg["seeds"]]
+                values = [identities[method, k, s][metric] for s in cfg["seeds"]]   # 该组 10 个种子的指标
+                # ±.055 只是横向抖动（纵坐标是真值），让同组 10 个点不互相压住；真正的分离靠 offset ±.16
                 ax.scatter(index + offset + np.linspace(-.055, .055, len(values)), values,
                            s=22, color=colors[method], alpha=.7)
                 means.append(np.mean(values))
+            # 折线连的是均值，因此能看出峰谷；注意 np.arange(3) 与 candidate_k 的长度硬绑定（本实验为 [8,10,12]）
             ax.plot(np.arange(3) + offset, means, marker="D", label=method, color=colors[method], linewidth=1)
         ax.set(xticks=np.arange(3), xticklabels=cfg["candidate_k"], xlabel="K", title=title)
         ax.grid(axis="y", alpha=.2)
         if metric == "calinski_harabasz":
-            ax.set_yscale("log")
+            ax.set_yscale("log")   # CH 跨 1e4~1e6 两个数量级，线性轴会把 K=12 以后的低谷压成一条平线
     axes[0].legend()
     fig.suptitle("P2 / Job190299: 10 seeds per group, n_init=3; dots=seeds, diamonds=means")
     fig.tight_layout()
     fig.savefig(output / "p2_metrics.png", dpi=180)
     plt.close(fig)
+    # ── 图 2：p2_stability.png —— 分区稳定性（种子内 + 跨方法）────────────────
+    # 左：6 个 (方法,K) 组，每组 10 个种子两两比较共 C(10,2)=45 对 ARI，
+    #     画中位数（D）与最小值（v）。最小值才代表"最坏一对种子"，是稳定性的下界；
+    #     y 轴固定 0.55~1.02 便于 6 组横向比较（若自动缩放，差异会被视觉放大）。
+    # 右：K=10 的 20×20 ARI 矩阵——前 10 行/列是 KMeans 的 10 个种子，后 10 个是 GMM 的，
+    #     所以四个象限分别是 KM×KM、KM×GM、GM×KM、GM×GM；ARI 对标签置换不变，无需对齐。
     matrix_labels = [f"{m}_k10_seed{s}" for m in p2.METHODS for s in cfg["seeds"]]
     matrix = np.asarray([[adjusted_rand_score(labels[a], labels[b]) for b in matrix_labels] for a in matrix_labels])
     fig, axes = plt.subplots(1, 2, figsize=(12.5, 5.2), gridspec_kw=dict(width_ratios=[1, 1.4]))
@@ -174,12 +191,15 @@ def run(source, output):
     axes[0].tick_params(axis="x", labelsize=8)
     axes[0].grid(axis="y", alpha=.2)
     axes[0].legend()
+    # vmin=.87 把 0.87~1 的差异放大到色阶上（低于 .87 的值仍是真实值，只是同色）；
+    # 若改成 vmin=0，绝大多数格子会接近同一种亮色，看不出"哪个种子偏了"
     im = axes[1].imshow(matrix, vmin=.87, vmax=1, cmap="viridis")
     tick_labels = [f"{'KM' if m == 'kmeans' else 'GM'}:{s}" for m in p2.METHODS for s in cfg["seeds"]]
     axes[1].set(xticks=range(20), yticks=range(20), xticklabels=tick_labels, yticklabels=tick_labels,
                 title="K=10: within and cross method ARI")
     axes[1].tick_params(axis="both", labelsize=6.5)
     plt.setp(axes[1].get_xticklabels(), rotation=90)
+    # 9.5 = 第 10 个下标与第 11 个下标之间：两条白线把 20×20 切成"方法内 / 跨方法"四块
     axes[1].axhline(9.5, color="white", linewidth=.8)
     axes[1].axvline(9.5, color="white", linewidth=.8)
     fig.colorbar(im, ax=axes[1], shrink=.8)

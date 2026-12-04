@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 import matplotlib
-matplotlib.use("Agg")
+matplotlib.use("Agg")   # 计算节点没有显示器：只把图写成 png，不弹交互窗口
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 import numpy as np
@@ -223,10 +223,22 @@ def load_implementation():
 
 
 def structure_plots(output, scores, labels, models):
+    """画三张结构图（分区对比、混淆矩阵、参数分布），只画图不重算。
+
+    输入全部来自已核验哈希的存档产物：
+      scores — 存档 PCA 的 (56000, 2) 嵌入，只用于二维可视化（解释 25.54% 方差，不是拟合空间的真值）；
+      labels — (seed17, seed20261123) 两套硬分区，第二套已按匈牙利算法对齐到 seed17 的编号；
+      models — 两组 (weights, means, variances)，直接从 npz 存档读出。
+    """
     aligned, mapping, table = align(*labels)
     changed = aligned != labels[0]
     np.save(output / "changed_mask.npy", changed)
     np.save(output / "contingency.npy", table)
+    # ── 图 1：gmm_anomaly_partition.png —— 三块并排，同一套 PCA 坐标 ──────────
+    # 左：seed17 的分区；中：seed20261123 分区（编号已对齐，所以颜色可比）；
+    # 右：只把两次分区不同的行涂红，其余灰色，直接看出"差异发生在哪一片区域"。
+    # 三张图共用 xlim/ylim 且 set_aspect("equal")，避免缩放不同造成"形状变了"的错觉；
+    # order 是固定种子 20261125 的随机排列，仅用来打散绘制顺序（否则同簇点会按行号聚成条带）。
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.8), constrained_layout=True)
     order = np.random.default_rng(20261125).permutation(len(scores))
     for ax, lab, name in zip(axes[:2], (labels[0], aligned), ("GMM seed17", "GMM seed20261123 (aligned)")):
@@ -243,6 +255,11 @@ def structure_plots(output, scores, labels, models):
         ax.set_ylim(scores[:, 1].min() - .5, scores[:, 1].max() + .5)
     fig.suptitle("Same archived PCA basis; captures 25.54% of full-data variance")
     fig.savefig(output / "gmm_anomaly_partition.png", dpi=180); plt.close(fig)
+    # ── 图 2：gmm_anomaly_contingency.png —— 两次运行的 10×10 混淆矩阵 ─────────
+    # table[i, j] = 在 seed17 属簇 i、在 seed20261123 属簇 j 的行数（全量 56000 行）；
+    # masked_equal(table, 0) 让零格留白而不是画成最浅色，LogNorm 让 1 与 3000 同屏可见；
+    # 格内数字为原始计数，超过 1000 用白字（深底）保证可读。对角线附近集中 = 两次分区基本一致。
+    # 注意：这只是两套无监督分区的一致度，不代表任何"真实类别"。
     fig, ax = plt.subplots(figsize=(8, 6.5), constrained_layout=True)
     im = ax.imshow(np.ma.masked_equal(table, 0), norm=LogNorm(vmin=1, vmax=table.max()), cmap="Blues")
     for i, j in np.ndindex(table.shape):
@@ -253,6 +270,11 @@ def structure_plots(output, scores, labels, models):
            ylabel="seed17 component (reference ID)", title="Full-data contingency; zero cells blank; no ground truth")
     fig.colorbar(im, ax=ax, label="Number of rows (log scale)")
     fig.savefig(output / "gmm_anomaly_contingency.png", dpi=180); plt.close(fig)
+    # ── 图 3：gmm_anomaly_parameters.png —— 参数层面的差异 ───────────────────
+    # 左：每个成分在 512 维上的方差分布（对数轴），箱体 whiskers 取 min/max（whis=(0,100) 即画全范围），
+    #     虚线 1e-4 = reg_covar 地板：贴在虚线上说明该成分被正则"托底"，方差已退化；
+    # 右：混合权重 w_k。两组成分按 mapping 对齐编号（reorder 让 x 轴顺序与 seed17 一致），
+    #     否则同一根柱子可能对应不同成分，"权重变了"就无从判断。
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8), constrained_layout=True)
     reorder = np.argsort(mapping)
     for offset, model, ind, color, title in zip((-.18, .18), models, (np.arange(10), reorder),
@@ -275,10 +297,19 @@ def structure_plots(output, scores, labels, models):
 
 
 def density_plot(output, normal, special, changed, scope):
+    """图 4：gmm_anomaly_density.png —— 每行对数密度的差值及其可加分解。
+
+    左：每行 log p(x) 的差值 delta = seed20261123 − seed17，按"分区是否改变"分两条阶梯直方图；
+        横轴用 symlog，因为差值在 0 附近密集、两端有长尾，线性轴会把尾部压没。
+    右：把平均差值精确分解为 4 项（权重 / 归一化常数 / 马氏距离 / 责任度熵），
+        两组柱子相加即为总平均差值 —— 这是"为什么这个种子似然更高"的可加性证据。
+    """
     delta = special["ll"] - normal["ll"]
     groups = group_contributions(normal, special, changed)
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.7), constrained_layout=True)
     # Shared bins on a symmetric log scale retain tails without hiding the bulk.
+    # 做法：先在 symlog 变换后的空间里等距取 70 个分箱，再变换回原尺度当 bins，
+    # 这样"变化组"和"未变化组"共用同一组 bin，两条直方图才能直接比高度。
     transformed = np.sign(delta) * np.log1p(np.abs(delta) / 10)
     transformed_bins = np.linspace(transformed.min() - .01, transformed.max() + .01, 70)
     bins = np.sign(transformed_bins) * 10 * np.expm1(np.abs(transformed_bins))
@@ -289,6 +320,8 @@ def density_plot(output, normal, special, changed, scope):
     axes[0].axvline(0, color="black", linewidth=.7)
     axes[0].set(xscale="symlog", xlabel="Delta log density (symlog): seed20261123 - seed17", ylabel="Sample count")
     axes[0].legend()
+    # 右图：4 项贡献之和 = 该组的 contribution_to_total_mean（group_contributions 里已用 assert_allclose 校验），
+    # 因此可以直接读出"似然差异主要来自哪一项"：权重、归一化、马氏距离还是责任度熵。
     for off, g, color in ((-.17, "unchanged", "#1f77b4"), (.17, "changed", "#d62728")):
         axes[1].bar(np.arange(4) + off, [groups[g]["terms"][t] for t in TERMS], width=.32, label=g, color=color)
     axes[1].set(xticks=range(4), xticklabels=TERMS,
@@ -433,6 +466,11 @@ def execute(args):
         summary["nearest_frozen_mean_identity_verified"] = True
         summary["full_interventions_executed"] = True
         # Summary is sealed even when metrics failed: preserve evidence, return nonzero.
+        # ── 图 5：gmm_anomaly_interventions.png —— 冻结均值后的四组干预对比 ──
+        # 四个变体见 VARIANTS：original / uniform_weights（权重全部设为 1/K）/
+        # shared_sphere（方差换成一个共享的球形值）/ uniform_shared（两者同时改），
+        # 三者都在"均值冻结"的前提下只动参数，所以指标变化只可能来自这些干预；
+        # 指标为空时用 NaN 画成缺口，避免"失败被当成 0"。
         fig, axes = plt.subplots(1, 3, figsize=(13, 4), constrained_layout=True)
         for ax, metric in zip(axes, ("silhouette", "calinski_harabasz", "davies_bouldin")):
             values = [results[n][metric] for n in VARIANTS]
